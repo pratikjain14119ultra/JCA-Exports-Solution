@@ -1,0 +1,994 @@
+// GlobalTradeOS (Unified Enterprise & Gov Edition)
+// Sovereign-Grade Multi-Tenant Database Architecture
+// Standard: PostgreSQL with Prisma ORM
+// Enforcing DECIMAL(18, 4) arithmetic precision across all currencies, unit rates, CBMs, dimensions, and weights.
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// ============================================================================
+// CORE TENANT & ORGANIZATION BOUNDED CONTEXT
+// ============================================================================
+
+enum TenantTier {
+  ENTERPRISE_CORE
+  GOVERNMENT_SOVEREIGN
+  GLOBAL_MULTINATIONAL
+}
+
+enum UserRole {
+  GLOBAL_ADMIN
+  EXPORT_DIRECTOR
+  LOGISTICS_ARCHITECT
+  WAREHOUSE_CHIEF
+  FINANCIAL_CONTROLLER
+  CA_AUDITOR
+  TAX_OFFICER
+  WHOLESALE_BUYER
+}
+
+model Tenant {
+  id                    String                 @id @default(uuid())
+  tenantCode            String                 @unique @db.VarChar(32) // e.g. "TEN-US-GLOBAL-01"
+  legalName             String                 @db.VarChar(255)
+  tradeName             String                 @db.VarChar(255)
+  taxRegistrationNumber String                 @db.VarChar(64) // GSTIN / VAT / EIN
+  ieCode                String?                @db.VarChar(32) // Importer Exporter Code (IEC)
+  adCode                String?                @db.VarChar(32) // Authorized Dealer Code for e-BRC
+  countryCode           String                 @db.VarChar(3) // ISO-3166-1 alpha-3 (e.g., "IND", "USA", "ARE")
+  baseCurrency          String                 @default("USD") @db.VarChar(3)
+  tier                  TenantTier             @default(ENTERPRISE_CORE)
+  isActive              Boolean                @default(true)
+  createdAt             DateTime               @default(now())
+  updatedAt             DateTime               @updatedAt
+
+  users                 User[]
+  warehouses            WarehouseFacility[]
+  products              ProductMaster[]
+  quotations            Quotation[]
+  proformaInvoices      ProformaInvoice[]
+  stockReservations     StockReservationHold[]
+  buyerAccounts         B2BBuyerAccount[]
+  purchaseBills         PurchaseBillScanOCR[]
+  transitScans          TransitDocumentScan[]
+  stuffingPlans         StuffingPlan[]
+  dualInvoices          SynchronizedDualInvoice[]
+  bankStatements        BankStatementFile[]
+  settlementTickets     HITLSettlementTicket[]
+  allocations           NMAllocationMap[]
+  exportIncentives      ExportIncentiveLedger[]
+  auditTrails           AuditTrailLog[]
+
+  @@index([tenantCode])
+  @@index([isActive])
+}
+
+model User {
+  id           String      @id @default(uuid())
+  tenantId     String
+  tenant       Tenant      @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  email        String      @unique @db.VarChar(255)
+  fullName     String      @db.VarChar(128)
+  role         UserRole    @default(LOGISTICS_ARCHITECT)
+  department   String?     @db.VarChar(64)
+  phoneNumber  String?     @db.VarChar(32)
+  isActive     Boolean     @default(true)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+
+  auditLogs    TaxValidationLog[]
+  settlements  HITLSettlementTicket[]
+
+  @@index([tenantId, role])
+}
+
+// ============================================================================
+// PRODUCT & MASTER PACKAGING SPECIFICATION CONTEXT
+// ============================================================================
+
+model ProductMaster {
+  id                 String             @id @default(uuid())
+  tenantId           String
+  tenant             Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sku                String             @db.VarChar(64)
+  hsCode             String             @db.VarChar(16) // Harmonized System tariff code (e.g. "6907.21.00")
+  name               String             @db.VarChar(255)
+  description        String?            @db.Text
+  unitOfMeasure      String             @default("PCS") @db.VarChar(16)
+  
+  // Single Piece Dimensions & Weight
+  pieceLengthCm      Decimal            @db.Decimal(18, 4)
+  pieceWidthCm       Decimal            @db.Decimal(18, 4)
+  pieceHeightCm      Decimal            @db.Decimal(18, 4)
+  pieceGrossWeightKg Decimal            @db.Decimal(18, 4)
+  pieceNetWeightKg   Decimal            @db.Decimal(18, 4)
+  pieceVolumeCbm     Decimal            @db.Decimal(18, 4)
+
+  // Master Carton Packaging Spec
+  piecesPerCarton    Int
+  cartonLengthCm     Decimal            @db.Decimal(18, 4)
+  cartonWidthCm      Decimal            @db.Decimal(18, 4)
+  cartonHeightCm     Decimal            @db.Decimal(18, 4)
+  cartonGrossWeightKg Decimal           @db.Decimal(18, 4)
+  cartonNetWeightKg  Decimal            @db.Decimal(18, 4)
+  cartonVolumeCbm    Decimal            @db.Decimal(18, 4)
+  maxStackingTier    Int                @default(8)
+  isFragile          Boolean            @default(false)
+  isHazardous        Boolean            @default(false)
+
+  // Default Tax & Incentive Rates
+  gstRatePercent     Decimal            @default(18.0000) @db.Decimal(18, 4)
+  rodtepRatePercent  Decimal            @default(2.2000) @db.Decimal(18, 4)
+  drawbackRatePercent Decimal           @default(1.5000) @db.Decimal(18, 4)
+  baseExportPriceUsd Decimal            @db.Decimal(18, 4)
+  baseDomesticPrice  Decimal            @db.Decimal(18, 4)
+
+  inventoryStocks    InventoryStockItem[]
+  quotationItems     QuotationItem[]
+  piItems            ProformaInvoiceItem[]
+  cartonCoordinates  PackedBoxCoordinate[]
+  allocationRecords  NMAllocationMap[]
+
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  @@unique([tenantId, sku])
+  @@index([tenantId, hsCode])
+}
+
+// ============================================================================
+// 1. QUOTATION & PROFORMA INVOICE CONTEXT (QuotationPIContext)
+// ============================================================================
+
+enum Incoterm {
+  EXW // Ex Works (Origin Warehouse)
+  FCA // Free Carrier (Named Place)
+  FOB // Free on Board (Origin Port)
+  CFR // Cost and Freight (Destination Port)
+  CIF // Cost, Insurance & Freight (Destination Port)
+  DAP // Delivered at Place (Buyer Facility)
+  DDP // Delivered Duty Paid (Destination Cleared)
+}
+
+enum QuotationStatus {
+  DRAFT
+  ISSUED_TO_BUYER
+  NEGOTIATING
+  ACCEPTED
+  CONVERTED_TO_PI
+  EXPIRED
+  REJECTED
+}
+
+enum PIStatus {
+  ACTIVE_RESERVED
+  PARTIALLY_ADVANCED
+  FULL_REMITTANCE_CONFIRMED
+  CONVERTED_TO_DUAL_INVOICE
+  EXPIRED_RELEASED
+  CANCELLED
+}
+
+model Quotation {
+  id                   String             @id @default(uuid())
+  tenantId             String
+  tenant               Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  quotationNumber      String             @unique @db.VarChar(64) // e.g., "QTN-2026-0891"
+  buyerName            String             @db.VarChar(255)
+  buyerCountry         String             @db.VarChar(3)
+  targetCurrency       String             @default("USD") @db.VarChar(3)
+  fxRateToBase         Decimal            @default(1.0000) @db.Decimal(18, 4)
+  status               QuotationStatus    @default(DRAFT)
+  validityDays         Int                @default(14)
+  issuedAt             DateTime           @default(now())
+  expiresAt            DateTime
+  
+  // Cost breakdown benchmarks
+  originPortName       String?            @db.VarChar(128)
+  destinationPortName  String?            @db.VarChar(128)
+  estimatedContainerType String?          @db.VarChar(32) // "20GP", "40GP", "40HC"
+
+  // Incremental Logistics Adders (Pre-computed for instant Incoterm toggling)
+  exwSubtotal          Decimal            @db.Decimal(18, 4)
+  domesticTruckingCost Decimal            @default(0.0000) @db.Decimal(18, 4)
+  originPortChaCfsCost Decimal            @default(0.0000) @db.Decimal(18, 4)
+  oceanFreightCost     Decimal            @default(0.0000) @db.Decimal(18, 4)
+  marineInsuranceCost  Decimal            @default(0.0000) @db.Decimal(18, 4)
+  destinationPortCost  Decimal            @default(0.0000) @db.Decimal(18, 4)
+  importCustomsDutyCost Decimal           @default(0.0000) @db.Decimal(18, 4)
+  destinationTruckingCost Decimal         @default(0.0000) @db.Decimal(18, 4)
+
+  // Side-by-side Incoterm Totals
+  priceExw             Decimal            @db.Decimal(18, 4)
+  priceFca             Decimal            @db.Decimal(18, 4)
+  priceFob             Decimal            @db.Decimal(18, 4)
+  priceCfr             Decimal            @db.Decimal(18, 4)
+  priceCif             Decimal            @db.Decimal(18, 4)
+  priceDap             Decimal            @db.Decimal(18, 4)
+  priceDdp             Decimal            @db.Decimal(18, 4)
+
+  items                QuotationItem[]
+  proformaInvoice      ProformaInvoice?
+
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+
+  @@index([tenantId, status])
+}
+
+model QuotationItem {
+  id                 String             @id @default(uuid())
+  quotationId        String
+  quotation          Quotation          @relation(fields: [quotationId], references: [id], onDelete: Cascade)
+  productId          String
+  product            ProductMaster      @relation(fields: [productId], references: [id])
+  quantityCartons    Int
+  totalPieces        Int
+  totalCbm           Decimal            @db.Decimal(18, 4)
+  totalGrossWeightKg Decimal            @db.Decimal(18, 4)
+  totalNetWeightKg   Decimal            @db.Decimal(18, 4)
+  
+  unitExwRate        Decimal            @db.Decimal(18, 4)
+  lineExwAmount      Decimal            @db.Decimal(18, 4)
+
+  createdAt          DateTime           @default(now())
+
+  @@index([quotationId, productId])
+}
+
+model ProformaInvoice {
+  id                   String                 @id @default(uuid())
+  tenantId             String
+  tenant               Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  piNumber             String                 @unique @db.VarChar(64) // e.g., "PI-2026-0042"
+  quotationId          String?                @unique
+  quotation            Quotation?             @relation(fields: [quotationId], references: [id])
+  buyerName            String                 @db.VarChar(255)
+  buyerTaxId           String?                @db.VarChar(64)
+  buyerAddress         String                 @db.Text
+  buyerCountry         String                 @db.VarChar(3)
+  selectedIncoterm     Incoterm               @default(FOB)
+  currency             String                 @default("USD") @db.VarChar(3)
+  fxRate               Decimal                @default(1.0000) @db.Decimal(18, 4)
+  status               PIStatus               @default(ACTIVE_RESERVED)
+  
+  totalAmount          Decimal                @db.Decimal(18, 4)
+  advanceRequiredPct   Decimal                @default(30.0000) @db.Decimal(18, 4)
+  advanceAmountDue     Decimal                @db.Decimal(18, 4)
+  advanceAmountPaid    Decimal                @default(0.0000) @db.Decimal(18, 4)
+  
+  // Banking Routing Instructions for Foreign Remittance
+  beneficiaryName      String                 @db.VarChar(255)
+  beneficiaryBank      String                 @db.VarChar(255)
+  accountIban          String                 @db.VarChar(64)
+  swiftBicCode         String                 @db.VarChar(32)
+  intermediaryBankName String?                @db.VarChar(255)
+  intermediarySwiftCode String?               @db.VarChar(32)
+  adCode               String?                @db.VarChar(32)
+
+  // Soft-hold inventory reservation window (e.g., 7 days)
+  reservationExpiresAt DateTime
+  isStockReleased      Boolean                @default(false)
+
+  items                ProformaInvoiceItem[]
+  stockReservations    StockReservationHold[]
+  dualInvoice          SynchronizedDualInvoice?
+  stuffingPlan         StuffingPlan?
+
+  createdAt            DateTime               @default(now())
+  updatedAt            DateTime               @updatedAt
+
+  @@index([tenantId, status])
+}
+
+model ProformaInvoiceItem {
+  id                 String             @id @default(uuid())
+  proformaInvoiceId  String
+  proformaInvoice    ProformaInvoice    @relation(fields: [proformaInvoiceId], references: [id], onDelete: Cascade)
+  productId          String
+  product            ProductMaster      @relation(fields: [productId], references: [id])
+  quantityCartons    Int
+  totalPieces        Int
+  unitRate           Decimal            @db.Decimal(18, 4)
+  totalAmount        Decimal            @db.Decimal(18, 4)
+  totalCbm           Decimal            @db.Decimal(18, 4)
+  totalGrossWeightKg Decimal            @db.Decimal(18, 4)
+
+  createdAt          DateTime           @default(now())
+
+  @@index([proformaInvoiceId, productId])
+}
+
+model StockReservationHold {
+  id                 String             @id @default(uuid())
+  tenantId           String
+  tenant             Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  proformaInvoiceId  String
+  proformaInvoice    ProformaInvoice    @relation(fields: [proformaInvoiceId], references: [id], onDelete: Cascade)
+  inventoryStockId   String
+  inventoryStock     InventoryStockItem @relation(fields: [inventoryStockId], references: [id])
+  reservedCartons    Int
+  reservedPieces     Int
+  expiresAt          DateTime
+  isReleased         Boolean            @default(false)
+  releasedAt         DateTime?
+
+  createdAt          DateTime           @default(now())
+
+  @@index([proformaInvoiceId, isReleased])
+}
+
+// ============================================================================
+// 2. MULTI-WAREHOUSE SPATIAL & STOCK CONTEXT (WarehouseContext)
+// ============================================================================
+
+enum StockStatus {
+  AVAILABLE_TO_SELL // Green: Unreserved, ready for quotation/export
+  SOFT_HELD_FOR_PI  // Amber: Reserved under active PI
+  STAGED_FOR_CONTAINER // Blue: Packed and waiting at loading bay
+  IN_TRANSIT        // Purple: On lorry to port or on ocean vessel
+  QUALITY_HOLD      // Red: Under lab inspection / damaged
+}
+
+model WarehouseFacility {
+  id                 String             @id @default(uuid())
+  tenantId           String
+  tenant             Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  facilityCode       String             @unique @db.VarChar(32) // "WH-MUM-01", "WH-DXB-02"
+  name               String             @db.VarChar(255)
+  city               String             @db.VarChar(128)
+  stateProvince      String             @db.VarChar(128)
+  countryCode        String             @db.VarChar(3)
+  totalCapacityCbm   Decimal            @db.Decimal(18, 4)
+  totalFloorAreaSqM  Decimal            @db.Decimal(18, 4)
+  totalRacksCount    Int                @default(0)
+  totalBinsCount     Int                @default(0)
+  isActive           Boolean            @default(true)
+
+  zones              WarehouseZone[]
+  stockItems         InventoryStockItem[]
+
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  @@index([tenantId, facilityCode])
+}
+
+model WarehouseZone {
+  id                 String             @id @default(uuid())
+  facilityId         String
+  facility           WarehouseFacility  @relation(fields: [facilityId], references: [id], onDelete: Cascade)
+  zoneCode           String             @db.VarChar(16) // "ZONE-A", "BAY-EAST"
+  zoneType           String             @default("RACK_STORAGE") @db.VarChar(32)
+  temperatureControl String             @default("AMBIENT") @db.VarChar(32)
+
+  aisles             WarehouseAisle[]
+
+  @@unique([facilityId, zoneCode])
+}
+
+model WarehouseAisle {
+  id                 String             @id @default(uuid())
+  zoneId             String
+  zone               WarehouseZone      @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  aisleNumber        String             @db.VarChar(16) // "A-01", "A-02"
+
+  racks              WarehouseRack[]
+
+  @@unique([zoneId, aisleNumber])
+}
+
+model WarehouseRack {
+  id                 String             @id @default(uuid())
+  aisleId            String
+  aisle              WarehouseAisle     @relation(fields: [aisleId], references: [id], onDelete: Cascade)
+  rackNumber         String             @db.VarChar(16) // "R-01", "R-02"
+  heightLevels       Int                @default(4)
+  posX               Decimal            @default(0.0) @db.Decimal(18, 4) // 3D spatial coordinate
+  posY               Decimal            @default(0.0) @db.Decimal(18, 4)
+  posZ               Decimal            @default(0.0) @db.Decimal(18, 4)
+
+  bins               WarehouseBin[]
+
+  @@unique([aisleId, rackNumber])
+}
+
+model WarehouseBin {
+  id                 String             @id @default(uuid())
+  rackId             String
+  rack               WarehouseRack      @relation(fields: [rackId], references: [id], onDelete: Cascade)
+  binCode            String             @db.VarChar(32) // "A-01-R-02-L3-B1"
+  levelNumber        Int                @default(1)
+  maxWeightCapacityKg Decimal           @db.Decimal(18, 4)
+  maxVolumeCapacityCbm Decimal          @db.Decimal(18, 4)
+  isOccupied         Boolean            @default(false)
+
+  stockItems         InventoryStockItem[]
+
+  @@unique([rackId, binCode])
+}
+
+model InventoryStockItem {
+  id                 String             @id @default(uuid())
+  tenantId           String
+  tenant             Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  facilityId         String
+  facility           WarehouseFacility  @relation(fields: [facilityId], references: [id])
+  binId              String?
+  bin                WarehouseBin?      @relation(fields: [binId], references: [id])
+  productId          String
+  product            ProductMaster      @relation(fields: [productId], references: [id])
+  batchLotNumber     String             @db.VarChar(64)
+  supplierPurchaseBillNo String?        @db.VarChar(64)
+  
+  // Physical Breakdown
+  onHandCartons      Int                @default(0)
+  onHandPieces       Int                @default(0)
+  reservedCartons    Int                @default(0) // PI Soft-Hold
+  stagedCartons      Int                @default(0) // Ready at loading dock
+  inTransitCartons   Int                @default(0) // In transit to port
+  status             StockStatus        @default(AVAILABLE_TO_SELL)
+
+  unitCostPrice      Decimal            @db.Decimal(18, 4)
+  totalCostValue     Decimal            @db.Decimal(18, 4)
+  manufactureDate    DateTime?
+  expiryDate         DateTime?
+
+  reservations       StockReservationHold[]
+  allocationRecords  NMAllocationMap[]
+
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  @@index([tenantId, productId, batchLotNumber])
+  @@index([facilityId, status])
+}
+
+// ============================================================================
+// 3. B2B WHOLESALE COMMERCE & CONTAINER BUILDER (B2BCommerceContext)
+// ============================================================================
+
+model B2BBuyerAccount {
+  id                 String             @id @default(uuid())
+  tenantId           String
+  tenant             Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  companyName        String             @db.VarChar(255)
+  accountCode        String             @unique @db.VarChar(32) // "BYR-EU-7819"
+  contactPerson      String             @db.VarChar(128)
+  email              String             @db.VarChar(255)
+  countryCode        String             @db.VarChar(3)
+  assignedCurrency   String             @default("USD") @db.VarChar(3)
+  discountTierPct    Decimal            @default(0.0000) @db.Decimal(18, 4)
+  creditLimitUsd     Decimal            @default(100000.0000) @db.Decimal(18, 4)
+  creditTermsDays    Int                @default(30)
+  isActive           Boolean            @default(true)
+
+  carts              B2BCart[]
+  rfqSubmissions     RFQSubmission[]
+
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  @@index([tenantId, accountCode])
+}
+
+model B2BCart {
+  id                 String             @id @default(uuid())
+  buyerAccountId     String
+  buyerAccount       B2BBuyerAccount    @relation(fields: [buyerAccountId], references: [id], onDelete: Cascade)
+  targetContainer    String             @default("40HC") @db.VarChar(16) // "20GP", "40GP", "40HC"
+  
+  // Real-Time Capacity Telemetry
+  totalCartons       Int                @default(0)
+  totalPieces        Int                @default(0)
+  totalCbm           Decimal            @default(0.0000) @db.Decimal(18, 4)
+  totalGrossWeightKg Decimal            @default(0.0000) @db.Decimal(18, 4)
+  cbmUtilizationPct  Decimal            @default(0.0000) @db.Decimal(18, 4)
+  weightUtilizationPct Decimal          @default(0.0000) @db.Decimal(18, 4)
+  isContainerFull    Boolean            @default(false)
+
+  items              B2BCartItem[]
+
+  updatedAt          DateTime           @updatedAt
+}
+
+model B2BCartItem {
+  id                 String             @id @default(uuid())
+  cartId             String
+  cart               B2BCart            @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  productId          String
+  quantityCartons    Int
+  unitPrice          Decimal            @db.Decimal(18, 4)
+  lineAmount         Decimal            @db.Decimal(18, 4)
+  lineCbm            Decimal            @db.Decimal(18, 4)
+  lineWeightKg       Decimal            @db.Decimal(18, 4)
+
+  createdAt          DateTime           @default(now())
+}
+
+model RFQSubmission {
+  id                 String             @id @default(uuid())
+  buyerAccountId     String
+  buyerAccount       B2BBuyerAccount    @relation(fields: [buyerAccountId], references: [id], onDelete: Cascade)
+  rfqNumber          String             @unique @db.VarChar(64)
+  requestedIncoterm  Incoterm           @default(FOB)
+  destinationPort    String             @db.VarChar(128)
+  specialNotes       String?            @db.Text
+  status             String             @default("PENDING_REVIEW") @db.VarChar(32)
+
+  createdAt          DateTime           @default(now())
+}
+
+// ============================================================================
+// 4. MULTIMODAL OCR, TAX & GST AUDITOR CONTEXT (TaxAuditContext)
+// ============================================================================
+
+enum TaxAuditStatus {
+  OCR_EXTRACTED
+  MATH_VERIFIED_CLEAN
+  DISCREPANCY_FLAGGED
+  AUTO_CORRECTED_BY_AUDITOR
+  MANUALLY_OVERRIDDEN
+  POSTED_TO_FINANCE
+}
+
+model PurchaseBillScanOCR {
+  id                    String              @id @default(uuid())
+  tenantId              String
+  tenant                Tenant              @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  billNumber            String              @db.VarChar(64)
+  billDate              DateTime
+  vendorName            String              @db.VarChar(255)
+  vendorGstin           String?             @db.VarChar(32)
+  vendorState           String              @db.VarChar(64)
+  buyerState            String              @db.VarChar(64)
+  
+  // Place of Supply Detection (POS)
+  isInterState          Boolean             // true -> IGST, false -> CGST + SGST
+  declaredTaxableAmount Decimal             @db.Decimal(18, 4)
+  calculatedTaxableAmount Decimal           @db.Decimal(18, 4)
+  declaredCgstAmount    Decimal             @default(0.0000) @db.Decimal(18, 4)
+  calculatedCgstAmount  Decimal             @default(0.0000) @db.Decimal(18, 4)
+  declaredSgstAmount    Decimal             @default(0.0000) @db.Decimal(18, 4)
+  calculatedSgstAmount  Decimal             @default(0.0000) @db.Decimal(18, 4)
+  declaredIgstAmount    Decimal             @default(0.0000) @db.Decimal(18, 4)
+  calculatedIgstAmount  Decimal             @default(0.0000) @db.Decimal(18, 4)
+  declaredTotalAmount   Decimal             @db.Decimal(18, 4)
+  calculatedTotalAmount Decimal             @db.Decimal(18, 4)
+  
+  mathDiscrepancyAmount Decimal             @default(0.0000) @db.Decimal(18, 4)
+  isMathAccurate        Boolean             @default(true)
+  auditStatus           TaxAuditStatus      @default(OCR_EXTRACTED)
+  documentFileUrl       String?             @db.Text
+  rawOcrJsonPayload     String?             @db.Text
+
+  lineItems             OCRLineItem[]
+  auditLogs             TaxValidationLog[]
+  allocations           NMAllocationMap[]
+
+  createdAt             DateTime            @default(now())
+  updatedAt             DateTime            @updatedAt
+
+  @@index([tenantId, billNumber, vendorGstin])
+  @@index([tenantId, auditStatus])
+}
+
+model OCRLineItem {
+  id                    String              @id @default(uuid())
+  purchaseBillId        String
+  purchaseBill          PurchaseBillScanOCR @relation(fields: [purchaseBillId], references: [id], onDelete: Cascade)
+  itemDescription       String              @db.VarChar(255)
+  hsCode                String?             @db.VarChar(16)
+  quantity              Decimal             @db.Decimal(18, 4)
+  unitPrice             Decimal             @db.Decimal(18, 4)
+  discountAmount        Decimal             @default(0.0000) @db.Decimal(18, 4)
+  
+  // Line Arithmetic Check: (Qty * UnitPrice) - Discount = Taxable
+  ocrTaxableAmount      Decimal             @db.Decimal(18, 4)
+  verifiedTaxableAmount Decimal             @db.Decimal(18, 4)
+  gstRatePercent        Decimal             @db.Decimal(18, 4)
+  ocrTaxAmount          Decimal             @db.Decimal(18, 4)
+  verifiedTaxAmount     Decimal             @db.Decimal(18, 4)
+  hasDiscrepancy        Boolean             @default(false)
+  discrepancyReason     String?             @db.VarChar(255)
+
+  createdAt             DateTime            @default(now())
+
+  @@index([purchaseBillId])
+}
+
+model TaxValidationLog {
+  id                    String              @id @default(uuid())
+  purchaseBillId        String
+  purchaseBill          PurchaseBillScanOCR @relation(fields: [purchaseBillId], references: [id], onDelete: Cascade)
+  userId                String?
+  user                  User?               @relation(fields: [userId], references: [id])
+  previousStateJson     String              @db.Text
+  correctedStateJson    String              @db.Text
+  actionTaken           String              @db.VarChar(64) // "AUTO_MATH_CORRECT", "POS_RULE_OVERRIDE"
+  correctionTimestamp   DateTime            @default(now())
+
+  @@index([purchaseBillId])
+}
+
+// ============================================================================
+// 5. 3D CONTAINER STUFFING & PHYSICS CONTEXT (SpatialLogisticsContext)
+// ============================================================================
+
+enum ContainerType {
+  C20_GP // 20' General Purpose (33.2 CBM, Max 28,200 kg)
+  C40_GP // 40' General Purpose (67.7 CBM, Max 26,700 kg)
+  C40_HC // 40' High Cube (76.4 CBM, Max 26,500 kg)
+  C45_HC // 45' High Cube (86.0 CBM, Max 27,800 kg)
+  LCL_PALLET // Less than Container Load Pallet Stack
+}
+
+model StuffingPlan {
+  id                     String                @id @default(uuid())
+  tenantId               String
+  tenant                 Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  planCode               String                @unique @db.VarChar(64) // "STUF-2026-0081"
+  proformaInvoiceId      String?               @unique
+  proformaInvoice        ProformaInvoice?      @relation(fields: [proformaInvoiceId], references: [id])
+  containerType          ContainerType         @default(C40_HC)
+  containerNumber        String?               @db.VarChar(32) // e.g., "MSCU7821940" (ISO 6346)
+  sealNumber             String?               @db.VarChar(32)
+  
+  // Container Internal Dimensions (cm)
+  internalLengthCm       Decimal               @db.Decimal(18, 4)
+  internalWidthCm        Decimal               @db.Decimal(18, 4)
+  internalHeightCm       Decimal               @db.Decimal(18, 4)
+  maxPayloadCapacityKg   Decimal               @db.Decimal(18, 4)
+  maxVolumeCapacityCbm   Decimal               @db.Decimal(18, 4)
+
+  // Computed Spatial Telemetry (Pre-calculated server-side)
+  totalPackedBoxes       Int                   @default(0)
+  totalPackedCbm         Decimal               @default(0.0000) @db.Decimal(18, 4)
+  totalCargoGrossWeightKg Decimal              @default(0.0000) @db.Decimal(18, 4)
+  cbmUtilizationPct      Decimal               @default(0.0000) @db.Decimal(18, 4)
+  weightUtilizationPct   Decimal               @default(0.0000) @db.Decimal(18, 4)
+  isWarning90Capacity    Boolean               @default(false)
+  isContainerLocked100   Boolean               @default(false)
+
+  // Physics & Axle Weight Distribution
+  centerOfGravityX       Decimal               @default(0.0000) @db.Decimal(18, 4) // Longitudinal (X-axis)
+  centerOfGravityY       Decimal               @default(0.0000) @db.Decimal(18, 4) // Lateral (Y-axis)
+  centerOfGravityZ       Decimal               @default(0.0000) @db.Decimal(18, 4) // Vertical (Z-axis)
+  frontAxleWeightKg      Decimal               @default(0.0000) @db.Decimal(18, 4)
+  rearAxleWeightKg       Decimal               @default(0.0000) @db.Decimal(18, 4)
+  isAxleLoadBalanced     Boolean               @default(true)
+
+  packedCoordinates      PackedBoxCoordinate[]
+  transitScan            TransitDocumentScan?
+
+  createdAt              DateTime              @default(now())
+  updatedAt              DateTime              @updatedAt
+
+  @@index([tenantId, planCode])
+}
+
+model PackedBoxCoordinate {
+  id                 String             @id @default(uuid())
+  stuffingPlanId     String
+  stuffingPlan       StuffingPlan       @relation(fields: [stuffingPlanId], references: [id], onDelete: Cascade)
+  productId          String
+  product            ProductMaster      @relation(fields: [productId], references: [id])
+  boxSequenceNumber  Int
+  
+  // 3D Spatial Box Positioning (Origin at bottom-left-rear of container in cm)
+  posX               Decimal            @db.Decimal(18, 4) // X: 0 to ContainerLength
+  posY               Decimal            @db.Decimal(18, 4) // Y: 0 to ContainerWidth
+  posZ               Decimal            @db.Decimal(18, 4) // Z: 0 to ContainerHeight
+  
+  dimX               Decimal            @db.Decimal(18, 4) // Oriented Box Length
+  dimY               Decimal            @db.Decimal(18, 4) // Oriented Box Width
+  dimZ               Decimal            @db.Decimal(18, 4) // Oriented Box Height
+  boxGrossWeightKg   Decimal            @db.Decimal(18, 4)
+  layerLevel         Int                @default(1)
+
+  createdAt          DateTime           @default(now())
+
+  @@index([stuffingPlanId, layerLevel])
+}
+
+// ============================================================================
+// 6. SYNCHRONIZED DUAL-BILLING & DISPATCH CONTEXT (BillingContext)
+// ============================================================================
+
+enum InvoiceType {
+  DOMESTIC_TAX_INVOICE
+  COMMERCIAL_EXPORT_INVOICE
+  SYNCHRONIZED_DUAL_SET
+}
+
+model SynchronizedDualInvoice {
+  id                      String                @id @default(uuid())
+  tenantId                String
+  tenant                  Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sharedInvoiceNumber     String                @unique @db.VarChar(64) // e.g. "EXP-2026-0042" (identical on both)
+  proformaInvoiceId       String?               @unique
+  proformaInvoice         ProformaInvoice?      @relation(fields: [proformaInvoiceId], references: [id])
+  
+  buyerName               String                @db.VarChar(255)
+  buyerCountry            String                @db.VarChar(3)
+  invoiceDate             DateTime              @default(now())
+  
+  // Financial Currency & FX Management
+  exportCurrency          String                @default("USD") @db.VarChar(3)
+  standardFxRate          Decimal               @db.Decimal(18, 4)
+  negotiatedManualFxRate  Decimal               @db.Decimal(18, 4) // Negotiated FX override
+  fxRealizedGainLoss      Decimal               @default(0.0000) @db.Decimal(18, 4)
+
+  // Dual Amounts
+  exportInvoiceTotalUsd   Decimal               @db.Decimal(18, 4)
+  domesticTaxInvoiceTotalInr Decimal            @db.Decimal(18, 4)
+  taxableValueInr         Decimal               @db.Decimal(18, 4)
+  igstAmountInr           Decimal               @default(0.0000) @db.Decimal(18, 4)
+  cgstAmountInr           Decimal               @default(0.0000) @db.Decimal(18, 4)
+  sgstAmountInr           Decimal               @default(0.0000) @db.Decimal(18, 4)
+
+  // Bank Deductions on Realization
+  swiftFeeDeducted        Decimal               @default(0.0000) @db.Decimal(18, 4)
+  intermediaryFeeDeducted Decimal               @default(0.0000) @db.Decimal(18, 4)
+  agentBrokerageDeducted  Decimal               @default(0.0000) @db.Decimal(18, 4)
+  netBankRealizationUsd   Decimal               @db.Decimal(18, 4)
+
+  // Transit & e-Way Bill Compliance
+  eWayBillNumber          String?               @db.VarChar(64)
+  eWayBillValidUntil      DateTime?
+  vehicleNumber           String?               @db.VarChar(32)
+  transporterId           String?               @db.VarChar(64)
+
+  // Automated Multi-Channel Dispatch Logs
+  isDispatchedWhatsApp    Boolean               @default(false)
+  whatsAppDispatchStatus  String?               @db.VarChar(32) // "DELIVERED", "READ", "FAILED"
+  isDispatchedEmail       Boolean               @default(false)
+  emailDispatchStatus     String?               @db.VarChar(32)
+
+  remittanceMatches       RemittanceMatch[]
+  allocations             NMAllocationMap[]
+
+  createdAt               DateTime              @default(now())
+  updatedAt               DateTime              @updatedAt
+
+  @@index([tenantId, sharedInvoiceNumber])
+}
+
+// ============================================================================
+// 7. PORT DOCUMENT CROSS-VERIFICATION CONTEXT (TransitAuditContext)
+// ============================================================================
+
+enum TransitDocType {
+  BILL_OF_LADING // Ocean Carrier BL
+  LORRY_RECEIPT // Transporter LR
+  WEIGHBRIDGE_SLIP // Port Terminal Gate In Weight Slip
+  CUSTOMS_SHIPPING_BILL // Customs Export Manifest
+  GATE_PASS // Factory Gate In/Out Pass
+}
+
+model TransitDocumentScan {
+  id                      String                @id @default(uuid())
+  tenantId                String
+  tenant                  Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  stuffingPlanId          String?               @unique
+  stuffingPlan            StuffingPlan?         @relation(fields: [stuffingPlanId], references: [id])
+  docType                 TransitDocType        @default(BILL_OF_LADING)
+  documentNumber          String                @db.VarChar(64)
+  carrierOrTransporterName String               @db.VarChar(255)
+  
+  // OCR Extracted Transit Attributes
+  extractedContainerNo    String                @db.VarChar(32)
+  extractedSealNo         String                @db.VarChar(32)
+  extractedGrossWeightKg  Decimal               @db.Decimal(18, 4)
+  extractedNetWeightKg    Decimal               @db.Decimal(18, 4)
+  extractedVesselName     String?               @db.VarChar(128)
+  extractedPortOfLoading  String?               @db.VarChar(128)
+  extractedPortOfDischarge String?              @db.VarChar(128)
+
+  // Cross-Verification Against Packing List / Stuffing Plan
+  isContainerMatch        Boolean               @default(true)
+  isSealMatch             Boolean               @default(true)
+  weightDiscrepancyKg     Decimal               @default(0.0000) @db.Decimal(18, 4)
+  isWeightWithinTolerance Boolean               @default(true) // Tolerance <= 200 kg
+  isClearedForPortLoading Boolean               @default(false)
+  flaggedDiscrepancyReason String?              @db.Text
+
+  createdAt               DateTime              @default(now())
+  updatedAt               DateTime              @updatedAt
+
+  @@index([tenantId, extractedContainerNo])
+}
+
+// ============================================================================
+// 8. BANK STATEMENT INGESTION & HITL SETTLEMENT CONTEXT (BankingContext)
+// ============================================================================
+
+enum SettlementStatus {
+  AUTO_MATCHED_HIGH_CONFIDENCE // >= 95% confidence
+  PENDING_HUMAN_RESOLUTION     // Low confidence, ambiguous payee/amount
+  RESOLVED_MANUALLY_BY_USER
+  REJECTED_UNIDENTIFIED
+}
+
+model BankStatementFile {
+  id                      String                @id @default(uuid())
+  tenantId                String
+  tenant                  Tenant                @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  bankName                String                @db.VarChar(128)
+  accountNumber           String                @db.VarChar(64)
+  fileSha256Checksum      String                @unique @db.VarChar(64) // SHA-256 for de-duplication
+  fileName                String                @db.VarChar(255)
+  parsedStatementPeriod   String                @db.VarChar(64)
+  totalCreditTransactions Int                   @default(0)
+  totalCreditAmountUsd    Decimal               @db.Decimal(18, 4)
+
+  transactions            StatementTransaction[]
+
+  uploadedAt              DateTime              @default(now())
+
+  @@index([tenantId, fileSha256Checksum])
+}
+
+model StatementTransaction {
+  id                      String                @id @default(uuid())
+  statementFileId         String
+  statementFile           BankStatementFile     @relation(fields: [statementFileId], references: [id], onDelete: Cascade)
+  transactionRef          String                @db.VarChar(128) // e.g., "SWIFT-INW-781920"
+  valueDate               DateTime
+  remitterName            String                @db.VarChar(255)
+  remitterCountry         String?               @db.VarChar(3)
+  creditedAmountUsd       Decimal               @db.Decimal(18, 4)
+  swiftChargesUsd         Decimal               @default(0.0000) @db.Decimal(18, 4)
+  rawNarration            String                @db.Text
+
+  settlementStatus        SettlementStatus      @default(PENDING_HUMAN_RESOLUTION)
+  matchConfidenceScore    Decimal               @default(0.0000) @db.Decimal(5, 2) // 0 to 100%
+
+  remittanceMatch         RemittanceMatch?
+  hitlTicket              HITLSettlementTicket?
+
+  createdAt               DateTime              @default(now())
+
+  @@index([statementFileId, settlementStatus])
+}
+
+model RemittanceMatch {
+  id                      String                  @id @default(uuid())
+  transactionId           String                  @unique
+  transaction             StatementTransaction    @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  dualInvoiceId           String
+  dualInvoice             SynchronizedDualInvoice @relation(fields: [dualInvoiceId], references: [id])
+  matchedAmountUsd        Decimal                 @db.Decimal(18, 4)
+  unrealizedBalanceUsd    Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  isSettlementComplete    Boolean                 @default(true)
+  settledAt               DateTime                @default(now())
+
+  @@index([dualInvoiceId])
+}
+
+model HITLSettlementTicket {
+  id                      String                  @id @default(uuid())
+  tenantId                String
+  tenant                  Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  transactionId           String                  @unique
+  transaction             StatementTransaction    @relation(fields: [transactionId], references: [id], onDelete: Cascade)
+  suggestedInvoiceIdsJson String                  @db.Text // JSON list of candidate invoices with similarity scores
+  resolutionNotes         String?                 @db.Text
+  resolvedByUserId        String?
+  resolvedByUser          User?                   @relation(fields: [resolvedByUserId], references: [id])
+  isResolved              Boolean                 @default(false)
+  resolvedAt              DateTime?
+
+  createdAt               DateTime                @default(now())
+
+  @@index([tenantId, isResolved])
+}
+
+// ============================================================================
+// 9. N:M ALLOCATION, LANDED COST & CA AUDIT CONTEXT (FinanceContext)
+// ============================================================================
+
+model NMAllocationMap {
+  id                      String                  @id @default(uuid())
+  tenantId                String
+  tenant                  Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  
+  // Many-to-Many Traceability Links
+  purchaseBillId          String
+  purchaseBill            PurchaseBillScanOCR     @relation(fields: [purchaseBillId], references: [id])
+  inventoryStockId        String
+  inventoryStock          InventoryStockItem      @relation(fields: [inventoryStockId], references: [id])
+  dualInvoiceId           String
+  dualInvoice             SynchronizedDualInvoice @relation(fields: [dualInvoiceId], references: [id])
+  productId               String
+  product                 ProductMaster           @relation(fields: [productId], references: [id])
+
+  allocatedCartons        Int
+  allocatedPieces         Int
+  purchaseUnitCostUsd     Decimal                 @db.Decimal(18, 4)
+  exportSaleUnitRateUsd   Decimal                 @db.Decimal(18, 4)
+  
+  // True Landed Cost Component Distribution
+  freightAllocatedUsd     Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  insuranceAllocatedUsd   Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  portHandlingAllocatedUsd Decimal                @default(0.0000) @db.Decimal(18, 4)
+  brokerageAllocatedUsd   Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  totalLandedCostUsd      Decimal                 @db.Decimal(18, 4)
+
+  // Real-Time Tentative Net Profitability
+  grossExportRevenueUsd   Decimal                 @db.Decimal(18, 4)
+  dutyDrawbackIncentiveUsd Decimal                @default(0.0000) @db.Decimal(18, 4)
+  rodtepIncentiveUsd      Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  netTentativeProfitUsd   Decimal                 @db.Decimal(18, 4)
+  netProfitMarginPercent  Decimal                 @db.Decimal(18, 4)
+
+  createdAt               DateTime                @default(now())
+
+  @@index([tenantId, dualInvoiceId, purchaseBillId])
+}
+
+model ExportIncentiveLedger {
+  id                      String                  @id @default(uuid())
+  tenantId                String
+  tenant                  Tenant                  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  shippingBillNumber      String                  @db.VarChar(64)
+  shippingBillDate        DateTime
+  portOfExportCode        String                  @db.VarChar(16) // e.g. "INNSA1" (Nhava Sheva)
+  fobValueInr             Decimal                 @db.Decimal(18, 4)
+  
+  rodtepClaimedInr        Decimal                 @db.Decimal(18, 4)
+  rodtepRealizedInr       Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  drawbackClaimedInr      Decimal                 @db.Decimal(18, 4)
+  drawbackRealizedInr     Decimal                 @default(0.0000) @db.Decimal(18, 4)
+  eBrcStatus              String                  @default("PENDING_BANK_REALIZATION") @db.VarChar(64) // "GENERATED", "CLOSED"
+  isAuditVerified         Boolean                 @default(false)
+
+  createdAt               DateTime                @default(now())
+  updatedAt               DateTime                @updatedAt
+
+  @@index([tenantId, shippingBillNumber])
+}
+
+// ============================================================================
+// 10. SYSTEM-WIDE IMMUTABLE AUDIT TRAIL LOGGING CONTEXT
+// ============================================================================
+
+enum AuditActionType {
+  ENTITY_CREATED
+  ENTITY_UPDATED
+  ENTITY_DELETED
+  STATUS_TRANSITIONED
+  PRICE_OVERRIDDEN
+  STOCK_RESERVED
+  STOCK_RELEASED
+  MATH_DISCREPANCY_CORRECTED
+  PORT_CLEARANCE_ISSUED
+  REMITTANCE_SETTLED_HITL
+  CA_REPORT_GENERATED
+}
+
+model AuditTrailLog {
+  id               String          @id @default(uuid())
+  tenantId         String
+  tenant           Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  entityName       String          @db.VarChar(64) // e.g. "Quotation", "ProformaInvoice", "InventoryStockItem", "NMAllocationMap"
+  entityId         String          @db.VarChar(64)
+  actionType       AuditActionType @default(ENTITY_UPDATED)
+  actorUserId      String?         @db.VarChar(64)
+  actorRole        String?         @db.VarChar(64)
+  actorIpAddress   String?         @db.VarChar(45)
+  previousStateJson String?        @db.Text
+  newStateJson     String?         @db.Text
+  changeSummary    String          @db.VarChar(512)
+  metadataJson     String?         @db.Text
+  timestamp        DateTime        @default(now())
+
+  @@index([tenantId, entityName, entityId])
+  @@index([tenantId, actionType, timestamp])
+}

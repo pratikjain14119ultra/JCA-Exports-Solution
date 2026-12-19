@@ -1,0 +1,6 @@
+{
+  "name": "GlobalTradeOS - Enterprise Export ERP & 3D Logistics Engine",
+  "description": "All-in-one Sovereign Global Export Operating System, Multi-Incoterm Quotation/PI Engine, WMS Spatial Rack Matrix, 3D Container Stuffing Physics Engine, Dual-Billing, OCR Tax/Transit Auditor, and CA Financial Settlement Platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
